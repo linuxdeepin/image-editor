@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2020 - 2023 UnionTech Software Technology Co., Ltd.
+// SPDX-FileCopyrightText: 2020-2026 UnionTech Software Technology Co., Ltd.
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -17,8 +17,11 @@ public:
     bool isValid() const;
     void start();
     void stop();
+    void setDevicePixelRatio(qreal dpr);
+    qreal devicePixelRatio() const;
 
 private:
+    qreal m_dpr = 1.0;
     QPointer<QMovie> m_movie;
 };
 
