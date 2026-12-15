@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2020 - 2022 UnionTech Software Technology Co., Ltd.
+// SPDX-FileCopyrightText: 2020-2026 UnionTech Software Technology Co., Ltd.
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -187,6 +187,7 @@ private:
     QPixmap getBlurPixmap(const QString &path, const imageViewerSpace::ItemInfo &info, const QPixmap &previousPix);
     void addLoadSpinner(bool enhanceImage = false);
     void hideSpinner();
+    void handleDevicePixelRatioChanged();
 
 private:
     bool m_isFitImage = false;
@@ -232,6 +233,7 @@ private:
     //是否可以旋转
     bool m_bRoate{false};
     qreal m_scal = 1.0;
+    qreal m_svgDevicePixelRatio = 1.0;
 
     NewImageLoadPhase m_newImageLoadPhase{FullFinish};
     int m_newImageRotateAngle = 0;

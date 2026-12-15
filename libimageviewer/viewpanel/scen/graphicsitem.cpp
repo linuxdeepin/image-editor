@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2020 - 2023 UnionTech Software Technology Co., Ltd.
+// SPDX-FileCopyrightText: 2020-2026 UnionTech Software Technology Co., Ltd.
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -22,7 +22,10 @@ LibGraphicsMovieItem::LibGraphicsMovieItem(const QString &fileName, const QStrin
     QObject::connect(m_movie, &QMovie::frameChanged, this, [=] {
         if (m_movie.isNull())
             return;
-        setPixmap(m_movie->currentPixmap());
+        QPixmap pixmap = m_movie->currentPixmap();
+        if (!pixmap.isNull())
+            pixmap.setDevicePixelRatio(m_dpr);
+        setPixmap(pixmap);
     });
     //自动执行播放
     m_movie->start();
@@ -62,6 +65,23 @@ void LibGraphicsMovieItem::stop()
     m_movie->stop();
 }
 
+void LibGraphicsMovieItem::setDevicePixelRatio(qreal dpr)
+{
+    m_dpr = (dpr > 0.0) ? dpr : 1.0;
+    if (m_movie.isNull())
+        return;
+    QPixmap pixmap = m_movie->currentPixmap();
+    if (pixmap.isNull())
+        return;
+    pixmap.setDevicePixelRatio(m_dpr);
+    setPixmap(pixmap);
+}
+
+qreal LibGraphicsMovieItem::devicePixelRatio() const
+{
+    return m_dpr;
+}
+
 LibGraphicsPixmapItem::LibGraphicsPixmapItem(const QPixmap &pixmap)
     : QGraphicsPixmapItem(pixmap, nullptr)
 {
@@ -74,7 +94,8 @@ LibGraphicsPixmapItem::~LibGraphicsPixmapItem()
 
 void LibGraphicsPixmapItem::setPixmap(const QPixmap &pixmap)
 {
-    cachePixmap = qMakePair(cachePixmap.first, pixmap);
+    // 新 pixmap 尚未按当前缩放变换生成缓存，不能复用旧的变换缓存
+    cachePixmap = qMakePair(qreal(-1), QPixmap());
     QGraphicsPixmapItem::setPixmap(pixmap);
 }
 

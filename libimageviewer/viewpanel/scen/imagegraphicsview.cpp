@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2020 - 2023 UnionTech Software Technology Co., Ltd.
+// SPDX-FileCopyrightText: 2020-2026 UnionTech Software Technology Co., Ltd.
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -354,6 +354,7 @@ void LibImageGraphicsView::setImage(const QString &path, const QImage &image)
         s->clear();
         resetTransform();
         m_movieItem = new LibGraphicsMovieItem(path, strfixL);
+        m_movieItem->setDevicePixelRatio(devicePixelRatioF());
         //        m_movieItem->start();
         // Make sure item show in center of view after reload
         setSceneRect(m_movieItem->boundingRect());
@@ -380,6 +381,7 @@ void LibImageGraphicsView::setImage(const QString &path, const QImage &image)
         m_imgSvgItem->setSharedRenderer(m_svgRenderer);
         //不会出现锯齿
         m_imgSvgItem->setCacheMode(QGraphicsItem::NoCache);
+        m_svgDevicePixelRatio = devicePixelRatioF();
         setSceneRect(m_imgSvgItem->boundingRect());
         s->addItem(m_imgSvgItem);
         emit imageChanged(path);
@@ -1100,6 +1102,79 @@ void LibImageGraphicsView::leaveEvent(QEvent *e)
     QGraphicsView::leaveEvent(e);
 }
 
+void LibImageGraphicsView::handleDevicePixelRatioChanged()
+{
+    const qreal dpr = devicePixelRatioF();
+    if (dpr <= 0.0)
+        return;
+
+    enum class ItemType {
+        None,
+        Pixmap,
+        Movie,
+        Svg
+    };
+    ItemType itemType = ItemType::None;
+    qreal oldDpr = 0.0;
+    const QPointF oldCenter = mapToScene(viewport()->rect().center());
+
+    if (m_pixmapItem) {
+        QPixmap pixmap = m_pixmapItem->pixmap();
+        if (pixmap.isNull())
+            return;
+        oldDpr = pixmap.devicePixelRatio();
+        if (qFuzzyCompare(oldDpr, dpr))
+            return;
+        pixmap.setDevicePixelRatio(dpr);
+        m_pixmapItem->setPixmap(pixmap);
+        setSceneRect(m_pixmapItem->boundingRect());
+        const auto children = m_pixmapItem->childItems();
+        for (QGraphicsItem *child : children) {
+            if (auto *maskItem = dynamic_cast<LibGraphicsMaskItem *>(child))
+                maskItem->setRect(m_pixmapItem->boundingRect());
+        }
+        itemType = ItemType::Pixmap;
+    } else if (m_movieItem) {
+        oldDpr = m_movieItem->devicePixelRatio();
+        if (qFuzzyCompare(oldDpr, dpr))
+            return;
+        m_movieItem->setDevicePixelRatio(dpr);
+        setSceneRect(m_movieItem->boundingRect());
+        itemType = ItemType::Movie;
+    } else if (m_imgSvgItem) {
+        oldDpr = m_svgDevicePixelRatio;
+        if (oldDpr > 0.0 && qFuzzyCompare(oldDpr, dpr))
+            return;
+        m_svgDevicePixelRatio = dpr;
+        setSceneRect(m_imgSvgItem->boundingRect());
+        itemType = ItemType::Svg;
+    } else {
+        return;
+    }
+
+    // 实时缩放只改变窗口 DPR，不会触发 resizeEvent；pixmap 的 DPR 与场景逻辑尺寸
+    // 必须跟着刷新，否则绘制时仍按旧 DPR 换算，图片会固定在左上角且尺寸不随窗口变化。
+    if (m_isFitWindow) {
+        fitWindow();
+    } else {
+        if (itemType == ItemType::Svg) {
+            if (oldDpr > 0.0) {
+                const qreal factor = oldDpr / dpr;
+                m_scal *= factor;
+                QGraphicsView::scale(factor, factor);
+                QGraphicsView::centerOn(oldCenter);
+                emit scaled(m_scal * 100);
+            }
+        } else if (oldDpr > 0.0) {
+            QGraphicsView::centerOn(oldCenter * (oldDpr / dpr));
+        }
+        titleBarControl();
+        emit transformChanged();
+    }
+    emit UpdateNavImg();
+    update();
+}
+
 void LibImageGraphicsView::resizeEvent(QResizeEvent *event)
 {
     qDebug() << "---" << __FUNCTION__ << "---" << event->size();
@@ -1157,7 +1232,15 @@ int static count = 0;
 bool LibImageGraphicsView::event(QEvent *event)
 {
     QEvent::Type evType = event->type();
-    if (evType == QEvent::TouchBegin || evType == QEvent::TouchUpdate ||
+#if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
+    const QEvent::Type dprChangeEvent = QEvent::DevicePixelRatioChange;
+#else
+    // Qt5 分数缩放补丁沿用该枚举值（222），Qt 6.6 起官方提供该枚举
+    const QEvent::Type dprChangeEvent = static_cast<QEvent::Type>(222);
+#endif
+    if (evType == dprChangeEvent) {
+        handleDevicePixelRatioChanged();
+    } else if (evType == QEvent::TouchBegin || evType == QEvent::TouchUpdate ||
             evType == QEvent::TouchEnd) {
         if (evType == QEvent::TouchBegin) {
             count = 0;
