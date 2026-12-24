@@ -21,6 +21,7 @@
 #include <QDir>
 #include <QDebug>
 #include <QUuid>
+#include <QBuffer>
 
 #include "unionimage/imageutils.h"
 extern "C" {
@@ -242,6 +243,11 @@ UNIONIMAGESHARED_EXPORT QString unionImageVersion()
 }
 
 QString PrivateDetectImageFormat(const QString &filepath);
+static bool isGvfsRemotePath(const QString &path)
+{
+    return path.contains(QStringLiteral("/gvfs/"));
+}
+
 UNIONIMAGESHARED_EXPORT bool loadStaticImageFromFile(const QString &path, QImage &res, QString &errorMsg, const QString &format_bar)
 {
     QFileInfo file_info(path);
@@ -259,14 +265,43 @@ UNIONIMAGESHARED_EXPORT bool loadStaticImageFromFile(const QString &path, QImage
     QString file_suffix_lower = file_suffix_upper.toLower();
 
     if (union_image_private.m_qtSupported.contains(file_suffix_upper)) {
+        // GVFS/FTP 等远程 FUSE 挂载不支持可靠的随机 seek，libmng 在异常流/短读下易触发整数下溢崩溃，
+        // 对远程 MNG 文件先顺序读入内存再由 QBuffer 提供可 seek 流解码。
+        QByteArray remoteMngData;
+        QBuffer remoteMngBuffer;
+        bool useMemBuffer = false;
+        constexpr qint64 kMaxRemoteMngBufferBytes = 50 * 1024 * 1024;
+        if (file_suffix_upper == "MNG" && isGvfsRemotePath(path) && file_info.size() <= kMaxRemoteMngBufferBytes) {
+            QFile remoteFile(path);
+            if (remoteFile.open(QIODevice::ReadOnly)) {
+                remoteMngData = remoteFile.readAll();
+                remoteFile.close();
+                if (!remoteMngData.isEmpty() && remoteMngData.size() == file_info.size()) {
+                    remoteMngBuffer.setData(remoteMngData);
+                    if (remoteMngBuffer.open(QIODevice::ReadOnly)) {
+                        useMemBuffer = true;
+                    }
+                }
+            }
+            if (!useMemBuffer) {
+                res = QImage();
+                errorMsg = "failed to buffer remote mng file: " + path;
+                return false;
+            }
+        }
+
         QImageReader reader;
         QImage res_qt;
-        reader.setFileName(path);
-        //当不能读取数据时,设置以内容判断格式进行加载,这样可以避免后缀名修改后文件无法打开的情况
-        if (!reader.canRead()) {
-            reader.setAutoDetectImageFormat(true);  //控制是否通过内容识别格式
-            reader.setDecideFormatFromContent(true); // 根据内容识别格式
-            reader.setFileName(path); //必须重新设置一下文件,才能触发内部加载方式的切换
+        if (useMemBuffer) {
+            reader.setDevice(&remoteMngBuffer);
+        } else {
+            reader.setFileName(path);
+            //当不能读取数据时,设置以内容判断格式进行加载,这样可以避免后缀名修改后文件无法打开的情况
+            if (!reader.canRead()) {
+                reader.setAutoDetectImageFormat(true);  //控制是否通过内容识别格式
+                reader.setDecideFormatFromContent(true); // 根据内容识别格式
+                reader.setFileName(path); //必须重新设置一下文件,才能触发内部加载方式的切换
+            }
         }
         if (format_bar.isEmpty()) {
             reader.setFormat(file_suffix_lower.toLatin1());
@@ -278,21 +313,32 @@ UNIONIMAGESHARED_EXPORT bool loadStaticImageFromFile(const QString &path, QImage
             res_qt = reader.read();
             if (res_qt.isNull()) {
                 //try old loading method
-                QString format = PrivateDetectImageFormat(path);
-                QImageReader readerF(path, format.toLatin1());
                 QImage try_res;
-                readerF.setAutoTransform(true);
-                if (readerF.canRead()) {
-                    qInfo() << "img can read, file:" << path;
-                    // 某些已损坏的PNG文件这里会返回false，但同时也读取到了数据，我们按正常流程处理
-                    if (readerF.read(&try_res)) {
-                        qInfo() << "img read success after can read, file:" << path;
-                    } else {
-                        qWarning() << "img read failed after can read, file:" << path;
+                if (useMemBuffer) {
+                    remoteMngBuffer.seek(0);
+                    QImageReader readerF(&remoteMngBuffer);
+                    readerF.setAutoDetectImageFormat(true);
+                    readerF.setDecideFormatFromContent(true);
+                    readerF.setAutoTransform(true);
+                    if (readerF.canRead()) {
+                        readerF.read(&try_res);
                     }
                 } else {
-                    errorMsg = "can't read image:" + readerF.errorString() + format;
-                    try_res = QImage(path);
+                    QString format = PrivateDetectImageFormat(path);
+                    QImageReader readerF(path, format.toLatin1());
+                    readerF.setAutoTransform(true);
+                    if (readerF.canRead()) {
+                        qInfo() << "img can read, file:" << path;
+                        // 某些已损坏的PNG文件这里会返回false，但同时也读取到了数据，我们按正常流程处理
+                        if (readerF.read(&try_res)) {
+                            qInfo() << "img read success after can read, file:" << path;
+                        } else {
+                            qWarning() << "img read failed after can read, file:" << path;
+                        }
+                    } else {
+                        errorMsg = "can't read image:" + readerF.errorString() + format;
+                        try_res = QImage(path);
+                    }
                 }
 
                 // 单独处理TIF格式情况
@@ -309,8 +355,13 @@ UNIONIMAGESHARED_EXPORT bool loadStaticImageFromFile(const QString &path, QImage
                                 + QUuid::createUuid().toString() + imageFile.fileName();
                         qDebug() << "convert" << imageFile.absoluteFilePath() << cacheFile << tempFile;
 
-                        // 转换图像编码格式
-                        int nRet = convertOldStyleImage(imageFile.absoluteFilePath().toUtf8().data(), tempFile.toUtf8().data());
+                        // tiffcp.c 内部使用全局状态变量，需加锁保证多线程调用安全
+                        static QMutex s_tiffConvertMutex;
+                        int nRet = -1;
+                        {
+                            QMutexLocker tiffLocker(&s_tiffConvertMutex);
+                            nRet = convertOldStyleImage(imageFile.absoluteFilePath().toUtf8().data(), tempFile.toUtf8().data());
+                        }
                         // 转换成功标识
                         static const int s_nFlagSucc = 0;
                         if (s_nFlagSucc == nRet) {
@@ -324,6 +375,8 @@ UNIONIMAGESHARED_EXPORT bool loadStaticImageFromFile(const QString &path, QImage
                                     QFile::rename(tempFile, cacheFile);
                                 }
                             }
+                        } else if (QFile::exists(tempFile)) {
+                            QFile::remove(tempFile);
                         }
                     }
                 }

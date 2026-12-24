@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2020 - 2022 UnionTech Software Technology Co., Ltd.
+// SPDX-FileCopyrightText: 2020 - 2026 UnionTech Software Technology Co., Ltd.
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -94,8 +94,11 @@ bool LibImageDataService::readThumbnailByPaths(const QString &thumbnailPath, con
     LibImageDataService::instance()->add(files);
 
     int threadCounts = static_cast<int>(readThreadGroup.size());
-    // 调整占用线程数量
-    int recommendThreadCounts = QThread::idealThreadCount() / 2;
+    // 调整占用线程数量；GVFS 远程挂载目录限制单线程预读，避免打满 gvfsd-ftp/smb 连接
+    bool hasRemoteGvfsPath = std::any_of(files.cbegin(), files.cend(), [](const QString &f) {
+        return f.contains(QStringLiteral("/gvfs/"));
+    });
+    int recommendThreadCounts = hasRemoteGvfsPath ? 1 : qMax(1, QThread::idealThreadCount() / 2);
     int needCoreCounts = qBound(1, files.size(), recommendThreadCounts);
     int curActivateThreads = 0;
 
@@ -103,6 +106,7 @@ bool LibImageDataService::readThumbnailByPaths(const QString &thumbnailPath, con
     for (int i = 0; i < threadCounts && i < needCoreCounts; ++i) {
         auto thread = readThreadGroup.at(static_cast<uint>(i));
         if (!thread->isRunning()) {
+            thread->setQuit(false);
             thread->start();
             curActivateThreads++;
         }
@@ -193,12 +197,13 @@ void LibImageDataService::stopReadThumbnail()
 {
     if (!readThreadGroup.empty()) {
         for (auto &thread : readThreadGroup) {
+            // 先绑定异步释放再通知退出，避免在 UI 主线程忙等 while(thread->isRunning()) 导致窗口假死/强制退出失败
+            connect(thread, &QThread::finished, thread, &QObject::deleteLater, Qt::UniqueConnection);
             thread->setQuit(true);
-        }
-
-        for (auto &thread : readThreadGroup) {
-            while (thread->isRunning());
-            thread->deleteLater();
+            thread->requestInterruption();
+            if (!thread->isRunning()) {
+                thread->deleteLater();
+            }
         }
 
         readThreadGroup.clear();
@@ -309,7 +314,7 @@ imageViewerSpace::PathType LibReadThumbnailThread::getPathType(const QString &im
 void LibReadThumbnailThread::run()
 {
     while (!LibImageDataService::instance()->isRequestQueueEmpty()) {
-        if (m_quit) {
+        if (m_quit || isInterruptionRequested()) {
             break;
         }
         QString res = LibImageDataService::instance()->pop();
@@ -317,5 +322,7 @@ void LibReadThumbnailThread::run()
             readThumbnail(res);
         }
     }
-    emit LibImageDataService::instance()->sigeUpdateListview();
+    if (!m_quit && !isInterruptionRequested()) {
+        emit LibImageDataService::instance()->sigeUpdateListview();
+    }
 }
